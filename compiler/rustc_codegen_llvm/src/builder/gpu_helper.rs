@@ -7,7 +7,9 @@ use rustc_middle::ty::offload_meta::{OffloadMetadata, OffloadSize};
 use rustc_span::bug;
 
 use crate::builder::Builder;
+use crate::builder::gpu_offload::OffloadGlobals;
 use crate::context::SimpleCx;
+use crate::intrinsic::TransferType;
 use crate::llvm::{self, FunctionSignature, Type, TypeKind, Value};
 
 pub(crate) fn scalar_width<'ll>(cx: &SimpleCx<'ll>, ty: Type<'ll>) -> u64 {
@@ -51,21 +53,70 @@ pub(crate) fn get_geps<'ll, 'tcx>(
     [a1, a2, a4]
 }
 
+pub(crate) fn synchronize_async_info<'ll, 'tcx>(
+    builder: &mut Builder<'_, 'll, 'tcx>,
+    offload_globals: &OffloadGlobals<'ll>,
+) {
+    let cx = builder.cx;
+    let ptr_ty = cx.type_ptr();
+    let null = cx.const_null(ptr_ty);
+
+    let async_info = builder.load(ptr_ty, offload_globals.async_info_global, Align::EIGHT);
+
+    let is_null = builder.icmp(rustc_codegen_ssa::common::IntPredicate::IntEQ, async_info, null);
+
+    let sync_bb = Builder::append_block(cx, builder.llfn(), "offload.async.sync");
+    let done_bb = Builder::append_block(cx, builder.llfn(), "offload.async.sync.done");
+
+    builder.cond_br(is_null, done_bb, sync_bb);
+
+    unsafe {
+        llvm::LLVMPositionBuilderAtEnd(builder.llbuilder(), sync_bb);
+    }
+
+    builder.call(
+        offload_globals.async_info_synchronize_ty,
+        None,
+        None,
+        offload_globals.async_info_synchronize,
+        ReturnSlot::Direct,
+        &[async_info],
+        None,
+        None,
+    );
+
+    builder.br(done_bb);
+
+    unsafe {
+        llvm::LLVMPositionBuilderAtEnd(builder.llbuilder(), done_bb);
+    }
+}
+
 pub(crate) fn generate_mapper_call<'ll, 'tcx>(
     builder: &mut Builder<'_, 'll, 'tcx>,
     geps: [Value<'ll>; 3],
+    offload_globals: &OffloadGlobals<'ll>,
     o_type: Value<'ll>,
     fn_to_call: Value<'ll>,
     fn_ty: FunctionSignature<'ll>,
     num_args: u64,
     s_ident_t: Value<'ll>,
+    transfer: TransferType,
 ) {
     let cx = builder.cx;
     let nullptr = cx.const_null(cx.type_ptr());
     let i64_max = cx.get_const_i64(u64::MAX);
     let num_args = cx.get_const_i32(num_args);
-    let args =
+    let mut args =
         vec![s_ident_t, i64_max, num_args, geps[0], geps[1], geps[2], o_type, nullptr, nullptr];
+    if matches!(transfer, TransferType::NowaitBegin) {
+        let i32_0 = cx.get_const_i32(0);
+        args.append(&mut vec![i32_0, nullptr, i32_0, nullptr]);
+    }
+    if matches!(transfer, TransferType::End) {
+        // Unmapping must not race with kernels still in flight on the async queue.
+        synchronize_async_info(builder, offload_globals);
+    }
     builder.call(fn_ty, None, None, fn_to_call, ReturnSlot::Direct, &args, None, None);
 }
 

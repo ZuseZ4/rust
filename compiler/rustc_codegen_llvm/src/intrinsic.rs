@@ -1,3 +1,4 @@
+// ignore-tidy-file-filelength
 use std::cmp::Ordering;
 use std::ffi::c_uint;
 use std::{assert_matches, iter, ptr};
@@ -128,6 +129,11 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
             }
             sym::autodiff => {
                 return codegen_autodiff(self, instance, args, result_layout, result_place);
+            }
+
+            sym::offload_sync => {
+                codegen_offload_sync(self);
+                return IntrinsicResult::WroteIntoPlace;
             }
 
             sym::offload_preload => {
@@ -1947,6 +1953,16 @@ fn codegen_autodiff<'ll, 'tcx>(
     )
 }
 
+fn codegen_offload_sync<'ll, 'tcx>(bx: &mut Builder<'_, 'll, 'tcx>) {
+    let cx = bx.cx;
+    let offload_globals_ref = cx.offload_globals.borrow();
+    let offload_globals = match offload_globals_ref.as_ref() {
+        Some(globals) => globals,
+        None => bug!("offload globals were not initialized"),
+    };
+    crate::builder::gpu_helper::synchronize_async_info(bx, offload_globals);
+}
+
 // For each preload{_mut} *call*, we now use some of our previous declared globals to move data to the gpu.
 // For now, we only handle the data transfer part of it. Consecutive calls become a no-op on the
 // LLVM side.
@@ -1996,9 +2012,20 @@ fn codegen_offload_preload<'ll, 'tcx>(
     let target_symbol = cx.generate_local_symbol_name("");
     let offload_data =
         gen_define_handling(cx, metadata, target_symbol, offload_globals, transfer_type);
-    let (b, c) = match transfer_type {
-        TransferType::Begin => (offload_data.memtransfer_begin, offload_globals.begin_mapper),
-        TransferType::End => (offload_data.memtransfer_end, offload_globals.end_mapper),
+    let (b, c, mapper_fn_ty) = match transfer_type {
+        TransferType::Begin => (
+            offload_data.memtransfer_begin,
+            offload_globals.begin_mapper,
+            offload_globals.mapper_fn_ty,
+        ),
+        TransferType::NowaitBegin => (
+            offload_data.memtransfer_begin,
+            offload_globals.nowait_begin_mapper,
+            offload_globals.nowait_mapper_fn_ty,
+        ),
+        TransferType::End => {
+            (offload_data.memtransfer_end, offload_globals.end_mapper, offload_globals.mapper_fn_ty)
+        }
         // logic bug
         TransferType::Kernel => bug!("Kernel transfer type is not valid for preload"),
     };
@@ -2015,16 +2042,20 @@ fn codegen_offload_preload<'ll, 'tcx>(
     crate::builder::gpu_helper::generate_mapper_call(
         bx,
         geps,
+        offload_globals,
         b,
         c,
-        offload_globals.mapper_fn_ty,
+        mapper_fn_ty,
         1,
         offload_globals.ident_t_global,
+        transfer_type,
     );
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub(crate) enum TransferType {
+    NowaitBegin,
     Begin,
     Kernel,
     End,

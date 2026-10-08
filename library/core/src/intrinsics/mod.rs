@@ -3308,10 +3308,17 @@ pub const fn offload_get_num_devices() -> i32;
 // be mapped back to the Host during drop calls.
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[allow(missing_docs)]
 pub fn offload_preload<P>(ptr: P);
+
+/// Waits for previously submitted offload operations to complete.
+#[rustc_intrinsic]
+#[rustc_nounwind]
+pub fn offload_sync();
 
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[allow(missing_docs)]
 pub fn offload_preload_end<P>(ptr: P);
 
 /// Inform Miri that a given pointer definitely has a certain alignment.

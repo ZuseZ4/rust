@@ -3,6 +3,7 @@ use std::ffi::CString;
 use bitflags::Flags;
 use llvm::Linkage::*;
 use rustc_abi::{Align, HasDataLayout, Integer, Primitive, Size};
+use rustc_codegen_ssa::common::IntPredicate;
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::mir::place::PlaceValue;
 use rustc_codegen_ssa::traits::{
@@ -21,6 +22,7 @@ use crate::llvm::AttributePlace::Function;
 use crate::llvm::{self, Linkage, Type, Value};
 
 // LLVM kernel-independent globals required for offloading
+#[allow(dead_code)]
 pub(crate) struct OffloadGlobals<'ll> {
     pub launcher_fn: llvm::Value<'ll>,
     pub launcher_ty: llvm::FunctionSignature<'ll>,
@@ -33,7 +35,23 @@ pub(crate) struct OffloadGlobals<'ll> {
     pub end_mapper: llvm::Value<'ll>,
     pub mapper_fn_ty: llvm::FunctionSignature<'ll>,
 
+    pub nowait_begin_mapper: llvm::Value<'ll>,
+    pub nowait_mapper_fn_ty: llvm::FunctionSignature<'ll>,
+
     pub ident_t_global: llvm::Value<'ll>,
+
+    pub async_info_create: llvm::Value<'ll>,
+    pub async_info_create_ty: llvm::FunctionSignature<'ll>,
+
+    pub async_info_synchronize: llvm::Value<'ll>,
+    pub async_info_synchronize_ty: llvm::FunctionSignature<'ll>,
+
+    pub async_info_destroy: llvm::Value<'ll>,
+    pub async_info_destroy_ty: llvm::FunctionSignature<'ll>,
+
+    pub async_kernel_launcher: llvm::Value<'ll>,
+    pub async_kernel_launcher_ty: llvm::FunctionSignature<'ll>,
+    pub async_info_global: llvm::Value<'ll>,
 }
 
 impl<'ll> OffloadGlobals<'ll> {
@@ -42,12 +60,54 @@ impl<'ll> OffloadGlobals<'ll> {
         let kernel_args_ty = KernelArgsTy::new_decl(cx);
         let offload_entry_ty = TgtOffloadEntry::new_decl(cx);
         let (begin_mapper, _, end_mapper, mapper_fn_ty) = gen_tgt_data_mappers(cx);
+        let (nowait_begin_mapper, nowait_mapper_fn_ty) = gen_tgt_data_nowait_mappers(cx);
         let ident_t_global = generate_at_one(cx);
+        // ptr __tgt_async_info_create(i64)
+        let async_info_create_ty = cx.type_func(&[cx.type_i64()], cx.type_ptr());
+
+        // i32 __tgt_async_info_synchronize(ptr)
+        let async_info_synchronize_ty = cx.type_func(&[cx.type_ptr()], cx.type_i32());
+
+        // void __tgt_async_info_destroy(ptr)
+        let async_info_destroy_ty = cx.type_func(&[cx.type_ptr()], cx.type_void());
+
+        // i32 __tgt_target_kernel_async(
+        //     ptr ident,
+        //     i64 device,
+        //     i32 num_teams,
+        //     i32 thread_limit,
+        //     ptr host_ptr,
+        //     ptr kernel_args,
+        //     ptr async_info)
+        let async_kernel_launcher_ty = cx.type_func(
+            &[
+                cx.type_ptr(),
+                cx.type_i64(),
+                cx.type_i32(),
+                cx.type_i32(),
+                cx.type_ptr(),
+                cx.type_ptr(),
+                cx.type_ptr(),
+            ],
+            cx.type_i32(),
+        );
 
         // We want LLVM's openmp-opt pass to pick up and optimize this module, since it covers both
         // openmp and offload optimizations.
         llvm::add_module_flag_u32(cx.llmod(), llvm::ModuleFlagMergeBehavior::Max, "openmp", 51);
 
+        let async_info_create =
+            declare_offload_fn(cx, "__tgt_async_info_create", async_info_create_ty);
+
+        let async_info_synchronize =
+            declare_offload_fn(cx, "__tgt_async_info_synchronize", async_info_synchronize_ty);
+
+        let async_info_destroy =
+            declare_offload_fn(cx, "__tgt_async_info_destroy", async_info_destroy_ty);
+
+        let async_kernel_launcher =
+            declare_offload_fn(cx, "__tgt_target_kernel_async", async_kernel_launcher_ty);
+        let async_info_global = get_or_create_async_info_global(cx);
         OffloadGlobals {
             launcher_fn,
             launcher_ty,
@@ -56,9 +116,81 @@ impl<'ll> OffloadGlobals<'ll> {
             begin_mapper,
             end_mapper,
             mapper_fn_ty,
+            nowait_begin_mapper,
+            nowait_mapper_fn_ty,
             ident_t_global,
+            async_info_create,
+            async_info_create_ty,
+            async_info_synchronize,
+            async_info_synchronize_ty,
+            async_info_destroy,
+            async_info_destroy_ty,
+            async_kernel_launcher,
+            async_kernel_launcher_ty,
+            async_info_global,
         }
     }
+}
+
+fn get_or_create_async_info_global<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>) -> llvm::Value<'ll> {
+    let name = c"__rust_offload_async_info";
+
+    if let Some(global) = unsafe { llvm::LLVMGetNamedGlobal(cx.llmod, name.as_ptr()) } {
+        return global;
+    }
+
+    let global = llvm::add_global(cx.llmod, cx.type_ptr(), name);
+    llvm::set_initializer(global, cx.const_null(cx.type_ptr()));
+    llvm::set_thread_local_mode(global, llvm::ThreadLocalMode::GeneralDynamic);
+    llvm::set_linkage(global, llvm::Linkage::LinkOnceODRLinkage);
+
+    global
+}
+
+pub(crate) fn get_or_create_async_info<'ll, 'tcx>(
+    builder: &mut Builder<'_, 'll, 'tcx>,
+    offload_globals: &OffloadGlobals<'ll>,
+) -> Value<'ll> {
+    let cx = builder.cx;
+    let ptr_ty = cx.type_ptr();
+    let null = cx.const_null(ptr_ty);
+
+    let current = builder.load(ptr_ty, offload_globals.async_info_global, Align::EIGHT);
+
+    let is_null = builder.icmp(IntPredicate::IntEQ, current, null);
+
+    let create_bb = Builder::append_block(cx, builder.llfn(), "offload.async.create");
+    let ready_bb = Builder::append_block(cx, builder.llfn(), "offload.async.ready");
+
+    builder.cond_br(is_null, create_bb, ready_bb);
+
+    unsafe {
+        llvm::LLVMPositionBuilderAtEnd(builder.llbuilder(), create_bb);
+    }
+
+    let device_id = cx.get_const_i64(u64::MAX); // -1/default device
+
+    let created = builder.call(
+        offload_globals.async_info_create_ty,
+        None,
+        None,
+        offload_globals.async_info_create,
+        ReturnSlot::Direct,
+        &[device_id],
+        None,
+        None,
+    );
+
+    builder.store(created, offload_globals.async_info_global, Align::EIGHT);
+
+    builder.br(ready_bb);
+
+    unsafe {
+        llvm::LLVMPositionBuilderAtEnd(builder.llbuilder(), ready_bb);
+    }
+
+    // Reload instead of needing a phi.
+    builder.load(ptr_ty, offload_globals.async_info_global, Align::EIGHT)
 }
 
 pub(crate) struct OffloadKernelDims<'ll> {
@@ -346,6 +478,24 @@ pub(crate) struct OffloadKernelGlobals<'ll> {
     pub region_id: llvm::Value<'ll>,
 }
 
+fn gen_tgt_data_nowait_mappers<'ll>(
+    cx: &CodegenCx<'ll, '_>,
+) -> (llvm::Value<'ll>, llvm::FunctionSignature<'ll>) {
+    let tptr = cx.type_ptr();
+    let ti64 = cx.type_i64();
+    let ti32 = cx.type_i32();
+
+    let args = vec![tptr, ti64, ti32, tptr, tptr, tptr, tptr, tptr, tptr, ti32, tptr, ti32, tptr];
+    let mapper_fn_ty = cx.type_func(&args, cx.type_void());
+    let mapper_begin = "__tgt_target_data_begin_nowait_mapper";
+    let begin_mapper_decl = declare_offload_fn(cx, mapper_begin, mapper_fn_ty);
+
+    let nounwind = llvm::AttributeKind::NoUnwind.create_attr(cx.llcx);
+    attributes::apply_to_llfn(begin_mapper_decl, Function, &[nounwind]);
+
+    (begin_mapper_decl, mapper_fn_ty)
+}
+
 fn gen_tgt_data_mappers<'ll>(
     cx: &CodegenCx<'ll, '_>,
 ) -> (llvm::Value<'ll>, llvm::Value<'ll>, llvm::Value<'ll>, llvm::FunctionSignature<'ll>) {
@@ -570,9 +720,9 @@ pub(crate) fn gen_call_handling<'ll, 'tcx>(
     let cx = builder.cx;
     let &OffloadKernelGlobals {
         offload_sizes,
-        memtransfer_begin,
+        memtransfer_begin: _,
         memtransfer_kernel,
-        memtransfer_end,
+        memtransfer_end: _,
         region_id,
     } = offload_data;
     let memtransfer_kernel = memtransfer_kernel.unwrap();
@@ -581,13 +731,10 @@ pub(crate) fn gen_call_handling<'ll, 'tcx>(
 
     let has_dynamic = metadata.iter().any(|m| !matches!(m.payload_size, OffloadSize::Static(_)));
 
-    let tgt_decl = offload_globals.launcher_fn;
-    let tgt_target_kernel_ty = offload_globals.launcher_ty;
+    let tgt_decl = offload_globals.async_kernel_launcher;
+    let tgt_target_kernel_ty = offload_globals.async_kernel_launcher_ty;
 
     let tgt_kernel_decl = &offload_globals.kernel_args_ty;
-    let begin_mapper_decl = offload_globals.begin_mapper;
-    let end_mapper_decl = offload_globals.end_mapper;
-    let fn_ty = offload_globals.mapper_fn_ty;
 
     let num_args = types.len() as u64;
     // `codegen_offload` builds `metadata` and `types` together from the callee's ABI arguments, so
@@ -625,15 +772,6 @@ pub(crate) fn gen_call_handling<'ll, 'tcx>(
     // Step 2)
     let s_ident_t = offload_globals.ident_t_global;
     let geps = get_geps(builder, a1, a2, a4, has_dynamic);
-    generate_mapper_call(
-        builder,
-        geps,
-        memtransfer_begin,
-        begin_mapper_decl,
-        fn_ty,
-        num_args,
-        s_ident_t,
-    );
     let values = KernelArgsTy::new(
         cx,
         num_args,
@@ -659,19 +797,11 @@ pub(crate) fn gen_call_handling<'ll, 'tcx>(
     }
 
     let device_id = builder.sext(device_id, cx.type_i64());
-    let args = vec![s_ident_t, device_id, num_workgroups, threads_per_block, region_id, a5];
+    let async_info = get_or_create_async_info(builder, offload_globals);
+    let args =
+        vec![s_ident_t, device_id, num_workgroups, threads_per_block, region_id, a5, async_info];
     builder.call(tgt_target_kernel_ty, None, None, tgt_decl, ReturnSlot::Direct, &args, None, None);
     // %41 = call i32 @__tgt_target_kernel(ptr @1, i64 -1, i32 2097152, i32 256, ptr @.kernel_1.region_id, ptr %kernel_args)
 
-    // Step 4)
-    let geps = get_geps(builder, a1, a2, a4, has_dynamic);
-    generate_mapper_call(
-        builder,
-        geps,
-        memtransfer_end,
-        end_mapper_decl,
-        fn_ty,
-        num_args,
-        s_ident_t,
-    );
+    // The data stays mapped: transfers are explicit (`preload`), and kernels run asynchronously.
 }
