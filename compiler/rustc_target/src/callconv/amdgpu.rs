@@ -78,7 +78,11 @@ where
         // Try to fill first registers with values and pass by_ref pointers for later indirect arguments
 
         if self.conv == CanonAbi::GpuKernel {
-            if arg.layout.is_aggregate() {
+            // Bench-only workaround: the rustc offload host side (`OffloadMetadata::handle_abi`)
+            // still packs `ScalarPair` kernel args (slices, `{ptr, len}` structs) as two scalar
+            // kernargs, so keep `PassMode::Pair` here instead of the byref path, like nvptx does.
+            let is_scalar_pair = matches!(arg.layout.backend_repr, BackendRepr::ScalarPair { .. });
+            if arg.layout.is_aggregate() && !is_scalar_pair {
                 if let Some(uniform) = single_element_struct_to_reg(cx, arg.layout) {
                     // Single element structs are passed directly as the inner type
                     arg.cast_to(uniform);
