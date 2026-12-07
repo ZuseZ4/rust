@@ -57,7 +57,9 @@ where
 {
     match arg.mode {
         super::PassMode::Ignore | super::PassMode::Direct(_) => return,
-        super::PassMode::Pair(_, _) => {}
+        // bench: the offload host side passes a ScalarPair (slice, `Region`) as two kernel
+        // arguments, so the device must not merge it into one 16-byte parameter.
+        super::PassMode::Pair(_, _) => return,
         super::PassMode::Cast { .. } | super::PassMode::IndirectUnsized { .. } => unreachable!(),
         super::PassMode::Indirect { .. } => {}
     }
