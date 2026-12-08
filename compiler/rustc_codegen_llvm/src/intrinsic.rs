@@ -1991,8 +1991,10 @@ fn codegen_offload_preload<'ll, 'tcx>(
         bug!("expected raw pointer argument");
     }
 
-    let ptr = match ptr_arg.val {
-        OperandValue::Immediate(ptr) => ptr,
+    // A pointer to a slice comes with its length, which gives the size of the transfer.
+    let (ptr, slice_len) = match ptr_arg.val {
+        OperandValue::Immediate(ptr) => (ptr, None),
+        OperandValue::Pair(ptr, len) => (ptr, Some(len)),
         _ => bug!("not handled"),
     };
 
@@ -2030,13 +2032,25 @@ fn codegen_offload_preload<'ll, 'tcx>(
         TransferType::Kernel => bug!("Kernel transfer type is not valid for preload"),
     };
     let has_dynamic = metadata.iter().any(|m| !matches!(m.payload_size, OffloadSize::Static(_)));
+    // `preper_datatransfers` reads a slice length from the argument after the pointer, which
+    // only kernel launches have. Here the size entry is left for the store below.
+    let placeholder = [OffloadMetadata { payload_size: OffloadSize::Static(0), mode: meta.mode }];
     let (a1, a2, a4) = crate::builder::gpu_helper::preper_datatransfers(
         bx,
         &args,
         offload_data.offload_sizes,
-        metadata,
+        if has_dynamic { &placeholder } else { metadata },
         has_dynamic,
     );
+    if has_dynamic {
+        let (OffloadSize::Slice { element_size }, Some(len)) = (meta.payload_size, slice_len)
+        else {
+            bug!("offload preload of an unsized type other than a slice: {:?}", ptr_arg.layout.ty)
+        };
+        let len = bx.intcast(len, cx.type_i64(), false);
+        let bytes = bx.mul(len, cx.get_const_i64(element_size));
+        bx.store(bytes, a4, Align::EIGHT);
+    }
     let geps = crate::builder::gpu_helper::get_geps(bx, a1, a2, a4, has_dynamic);
 
     crate::builder::gpu_helper::generate_mapper_call(
